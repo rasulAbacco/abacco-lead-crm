@@ -2,8 +2,8 @@
 //
 // Day        = US Central calendar date (the night shift in IST is one US day).
 // Biometric  = first and last punch of the day on the machine.
-//   PRESENT       first->last >= 9h (FULL_DAY_HOURS)
-//   HALF_DAY      both punches but less than 9h
+//   PRESENT       first->last >= 9h (FULL_DAY_HOURS); on a Saturday >= 6h (SATURDAY_FULL_DAY_HOURS)
+//   HALF_DAY      both punches but less than that (9h weekdays, 6h Saturdays)
 //   MISSING_OUT   only one punch on a past day (forgot to punch out)
 //   IN            only one punch so far today (still working)
 //   ABSENT        working day without any punch (past days only)
@@ -65,6 +65,15 @@ export const parseSaturdaysOff = (s) =>
         .filter((n) => n >= 1 && n <= 5),
     ),
   ].sort();
+
+/** Minimum hours for a full day on a Saturday (Saturday shift is shorter).
+ *  Set SATURDAY_FULL_DAY_HOURS in .env to change (default 6). */
+export const SATURDAY_FULL_DAY_HOURS =
+  Number(process.env.SATURDAY_FULL_DAY_HOURS) || 6;
+
+/** Full-day threshold in hours for a given weekday (0 = Sun ... 6 = Sat) */
+export const fullDayHoursFor = (weekday) =>
+  weekday === 6 ? SATURDAY_FULL_DAY_HOURS : config.fullDayHours;
 
 /** Normal rule only (no calendar): Sunday off, Saturday per the person's rule.
  *  satOff = which Saturdays of the month are off for ALTERNATE people (default 2nd + 4th). */
@@ -209,7 +218,7 @@ export function evaluateDay(
     if (punches.length >= 2 && span > 0) {
       minutes = Math.floor(span / 60000);
       status =
-        minutes >= config.fullDayHours * 60
+        minutes >= fullDayHoursFor(day.weekday) * 60
           ? "PRESENT"
           : isToday
             ? "IN"
@@ -425,6 +434,7 @@ export async function monthlyAttendance(year, month, { employeeId } = {}) {
     month,
     label: `${MONTH_NAMES[month - 1]} ${year}`,
     fullDayHours: config.fullDayHours,
+    saturdayFullDayHours: SATURDAY_FULL_DAY_HOURS,
     days: days.map((d) => ({ date: d.date, day: d.day, weekday: d.weekday })),
     rows,
   };

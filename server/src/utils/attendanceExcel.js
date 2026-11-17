@@ -417,7 +417,7 @@ export function attendanceWorkbookBuffer(report) {
     ],
     [
       cell(
-        `Full day = ${report.fullDayHours}+ hours between first and last punch. Day = US Central date; times in IST.`,
+        `Full day = ${report.fullDayHours}+ hours between first and last punch (Saturday: ${report.saturdayFullDayHours ?? 6}+ hours). Day = US Central date; times in IST.`,
         { font: { italic: true, color: { rgb: "6B7280" } } },
       ),
     ],

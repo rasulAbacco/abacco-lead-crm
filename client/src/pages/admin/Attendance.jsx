@@ -162,7 +162,8 @@ function EmployeeMonth({ row, report, onClose }) {
       </div>
       <p className="text-xs text-muted mt-3">
         Times are IST. * = worked on a week off or holiday. Full day ={" "}
-        {report.fullDayHours} hours or more.
+        {report.fullDayHours} hours or more (Saturday:{" "}
+        {report.saturdayFullDayHours ?? 6} hours).
       </p>
     </Modal>
   );
@@ -293,7 +294,7 @@ function MonthlyReport() {
             <StatCard
               label="Half days"
               value={num(tot("halfDay"))}
-              hint={`Under ${data.fullDayHours} hours`}
+              hint={`Under ${data.fullDayHours} hours (Sat: ${data.saturdayFullDayHours ?? 6})`}
               icon={Clock}
               tone="orange"
             />
