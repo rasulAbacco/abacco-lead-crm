@@ -85,6 +85,8 @@ function Legend() {
 }
 
 /* Calendar for one employee */
+const FULL_LABEL = { H: "Holiday", WO: "Week off", A: "Absent" };
+
 function EmployeeMonth({ row, report, onClose }) {
   const lead = report.days[0]?.weekday || 0;
   return (
@@ -152,6 +154,12 @@ function EmployeeMonth({ row, report, onClose }) {
                 {d.hours}
               </div>
             )}
+            {!d.firstPunchIST && FULL_LABEL[d.code] && (
+              <div className="text-[11px] sm:text-[12px] font-bold mt-1 leading-tight">{d.code === "H" && d.weekday === 0 && !d.dayNote ? "Sunday" : FULL_LABEL[d.code]}</div>
+            )}
+            {d.dayNote && (
+              <div className="text-[10px] sm:text-[11px] leading-tight mt-0.5 opacity-80 break-words" title={d.dayNote}>{d.dayNote}</div>
+            )}
             {d.system?.notClockedOut && (
               <div className="text-[10px] font-semibold text-leave leading-tight mt-0.5">
                 Not clocked out
@@ -162,8 +170,7 @@ function EmployeeMonth({ row, report, onClose }) {
       </div>
       <p className="text-xs text-muted mt-3">
         Times are IST. * = worked on a week off or holiday. Full day ={" "}
-        {report.fullDayHours} hours or more (Saturday:{" "}
-        {report.saturdayFullDayHours ?? 6} hours).
+        {report.fullDayHours} hours or more.
       </p>
     </Modal>
   );
@@ -294,7 +301,7 @@ function MonthlyReport() {
             <StatCard
               label="Half days"
               value={num(tot("halfDay"))}
-              hint={`Under ${data.fullDayHours} hours (Sat: ${data.saturdayFullDayHours ?? 6})`}
+              hint={`Under ${data.fullDayHours} hours`}
               icon={Clock}
               tone="orange"
             />
@@ -485,24 +492,10 @@ function PunchLog({ employees }) {
         <>
           {data.summary && data.date !== "all" && (
             <div className="flex flex-wrap gap-2 px-4 py-3 border-b border-line text-[12.5px]">
-              <span className="rounded-full bg-lime px-2.5 py-0.5 font-semibold">
-                {data.summary.punched} punched
-              </span>
-              {data.summary.notPunched > 0 && (
-                <span className="rounded-full border border-dashed border-line bg-white px-2.5 py-0.5 font-semibold text-muted">
-                  {data.summary.notPunched} not punched yet
-                </span>
-              )}
-              {data.summary.absent > 0 && (
-                <span className="rounded-full bg-teal-deep text-white px-2.5 py-0.5 font-semibold">
-                  {data.summary.absent} absent
-                </span>
-              )}
-              {!data.dayClosed && (
-                <span className="text-muted self-center">
-                  Day still running, final at 4:30 AM IST
-                </span>
-              )}
+              <span className="rounded-full bg-lime px-2.5 py-0.5 font-semibold">{data.summary.punched} punched</span>
+              {data.summary.notPunched > 0 && <span className="rounded-full border border-dashed border-line bg-white px-2.5 py-0.5 font-semibold text-muted">{data.summary.notPunched} not punched yet</span>}
+              {data.summary.absent > 0 && <span className="rounded-full bg-teal-deep text-white px-2.5 py-0.5 font-semibold">{data.summary.absent} absent</span>}
+              {!data.dayClosed && <span className="text-muted self-center">Day still running, final at 4:30 AM IST</span>}
             </div>
           )}
           <table className="w-full text-sm table-fixed">
@@ -521,38 +514,17 @@ function PunchLog({ employees }) {
               {data.rows.map((r) => (
                 <tr key={r.id} className="hover:bg-pearl/60">
                   <TD className="truncate">
-                    {r.name ? (
-                      <span className="font-medium">{r.name}</span>
-                    ) : (
-                      <span className="font-medium text-muted">
-                        Card not linked
-                      </span>
-                    )}
+                    {r.name ? <span className="font-medium">{r.name}</span> : <span className="font-medium text-muted">Card not linked</span>}
                   </TD>
                   <TD className="num hidden sm:table-cell">{r.enrollmentId}</TD>
-                  <TD className="num hidden md:table-cell text-ink-soft">
-                    {r.workDate}
-                  </TD>
+                  <TD className="num hidden md:table-cell text-ink-soft">{r.workDate}</TD>
                   <TD className="num">{r.inPunchIST || "—"}</TD>
-                  <TD className="num hidden sm:table-cell">
-                    {r.outPunchIST || "—"}
-                  </TD>
-                  <TD className="num hidden lg:table-cell text-right">
-                    {r.hours || "—"}
-                  </TD>
+                  <TD className="num hidden sm:table-cell">{r.outPunchIST || "—"}</TD>
+                  <TD className="num hidden lg:table-cell text-right">{r.hours || "—"}</TD>
                   <TD>
                     {r.code ? (
-                      <span
-                        className={cx(
-                          "inline-flex items-center gap-1.5 rounded-full border px-2.5 h-6 text-[12px] font-semibold whitespace-nowrap",
-                          CODE_STYLE[r.code],
-                        )}
-                      >
-                        {r.status || CODE_LABEL[r.code]}
-                      </span>
-                    ) : (
-                      "—"
-                    )}
+                      <span className={cx("inline-flex items-center gap-1.5 rounded-full border px-2.5 h-6 text-[12px] font-semibold whitespace-nowrap", CODE_STYLE[r.code])}>{r.status || CODE_LABEL[r.code]}</span>
+                    ) : "—"}
                   </TD>
                 </tr>
               ))}
