@@ -1,4 +1,6 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import MyAttendance from "./MyAttendance";
 import {
   BarChart,
   Bar as RBar,
@@ -297,25 +299,41 @@ function Announcements() {
   );
 }
 
+const TABS = ["performance", "attendance", "team", "deals"];
+
 export default function MyReport() {
-  const [tab, setTab] = useState("performance");
+  // ?tab=attendance&month=2026-11 opens the attendance report (link from the notification)
+  const [params, setParams] = useSearchParams();
+  const urlTab = TABS.includes(params.get("tab")) ? params.get("tab") : null;
+  const [tab, setTabState] = useState(urlTab || "performance");
+  useEffect(() => {
+    if (urlTab) setTabState(urlTab);
+  }, [urlTab, params]);
+  const setTab = (t) => {
+    setTabState(t);
+    setParams(t === "performance" ? {} : { tab: t }, { replace: true });
+  };
   return (
     <>
       <PageHeader
         title="My report"
         emoji="📊"
-        subtitle="Your results and your team's monthly report."
+        subtitle="Your results, your attendance and your team's monthly report."
       />
       <Tabs
         value={tab}
         onChange={setTab}
         tabs={[
           { value: "performance", label: "My performance" },
+          { value: "attendance", label: "My attendance" },
           { value: "team", label: "Team report" },
           { value: "deals", label: "Deal amounts" },
         ]}
       />
       {tab === "performance" && <MyPerformance />}
+      {tab === "attendance" && (
+        <MyAttendance initialMonth={params.get("month") || ""} />
+      )}
       {tab === "team" && <TeamReport />}
       {tab === "deals" && <Announcements />}
     </>

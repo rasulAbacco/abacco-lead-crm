@@ -3,7 +3,6 @@ import { useMemo, useState } from "react";
 import {
   CalendarCheck,
   Download,
-  Mail,
   Fingerprint,
   Cpu,
   Plus,
@@ -38,6 +37,7 @@ import {
 } from "../../components/ui";
 import WorkingDays from "./WorkingDays";
 import PunchReport from "./PunchReport";
+import AttendanceMailStatus from "./AttendanceMailStatus";
 
 // Palette only: lime = present, teal = absent, pearl = days off
 const CODE_STYLE = {
@@ -155,10 +155,19 @@ function EmployeeMonth({ row, report, onClose }) {
               </div>
             )}
             {!d.firstPunchIST && FULL_LABEL[d.code] && (
-              <div className="text-[11px] sm:text-[12px] font-bold mt-1 leading-tight">{d.code === "H" && d.weekday === 0 && !d.dayNote ? "Sunday" : FULL_LABEL[d.code]}</div>
+              <div className="text-[11px] sm:text-[12px] font-bold mt-1 leading-tight">
+                {d.code === "H" && d.weekday === 0 && !d.dayNote
+                  ? "Sunday"
+                  : FULL_LABEL[d.code]}
+              </div>
             )}
             {d.dayNote && (
-              <div className="text-[10px] sm:text-[11px] leading-tight mt-0.5 opacity-80 break-words" title={d.dayNote}>{d.dayNote}</div>
+              <div
+                className="text-[10px] sm:text-[11px] leading-tight mt-0.5 opacity-80 break-words"
+                title={d.dayNote}
+              >
+                {d.dayNote}
+              </div>
             )}
             {d.system?.notClockedOut && (
               <div className="text-[10px] font-semibold text-leave leading-tight mt-0.5">
@@ -203,23 +212,6 @@ function MonthlyReport() {
   const tot = (k, sub = "summary") =>
     rows.reduce((s, r) => s + (r[sub][k] || 0), 0);
 
-  async function emailNow() {
-    if (!window.confirm(`Email the ${data?.label} attendance report now?`))
-      return;
-    setBusy("mail");
-    try {
-      const r = await api("/attendance/admin/monthly/email", {
-        method: "POST",
-        body: { year: y, month: m },
-      });
-      toast(`Report emailed to ${r.to}`);
-    } catch (e) {
-      toast(e.message, "error");
-    } finally {
-      setBusy("");
-    }
-  }
-
   return (
     <>
       <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
@@ -261,9 +253,6 @@ function MonthlyReport() {
         </div>
         <div className="flex flex-wrap gap-2">
           <RefreshButton onClick={reload} spinning={refreshing} />
-          <Button icon={Mail} loading={busy === "mail"} onClick={emailNow}>
-            Email report
-          </Button>
           <Button
             variant="blue"
             icon={Download}
@@ -287,6 +276,7 @@ function MonthlyReport() {
         </div>
       </div>
       <ErrorNote error={error} onRetry={reload} />
+      <AttendanceMailStatus year={y} month={m} />
       {loading ? (
         <Spinner />
       ) : (
@@ -492,10 +482,24 @@ function PunchLog({ employees }) {
         <>
           {data.summary && data.date !== "all" && (
             <div className="flex flex-wrap gap-2 px-4 py-3 border-b border-line text-[12.5px]">
-              <span className="rounded-full bg-lime px-2.5 py-0.5 font-semibold">{data.summary.punched} punched</span>
-              {data.summary.notPunched > 0 && <span className="rounded-full border border-dashed border-line bg-white px-2.5 py-0.5 font-semibold text-muted">{data.summary.notPunched} not punched yet</span>}
-              {data.summary.absent > 0 && <span className="rounded-full bg-teal-deep text-white px-2.5 py-0.5 font-semibold">{data.summary.absent} absent</span>}
-              {!data.dayClosed && <span className="text-muted self-center">Day still running, final at 4:30 AM IST</span>}
+              <span className="rounded-full bg-lime px-2.5 py-0.5 font-semibold">
+                {data.summary.punched} punched
+              </span>
+              {data.summary.notPunched > 0 && (
+                <span className="rounded-full border border-dashed border-line bg-white px-2.5 py-0.5 font-semibold text-muted">
+                  {data.summary.notPunched} not punched yet
+                </span>
+              )}
+              {data.summary.absent > 0 && (
+                <span className="rounded-full bg-teal-deep text-white px-2.5 py-0.5 font-semibold">
+                  {data.summary.absent} absent
+                </span>
+              )}
+              {!data.dayClosed && (
+                <span className="text-muted self-center">
+                  Day still running, final at 4:30 AM IST
+                </span>
+              )}
             </div>
           )}
           <table className="w-full text-sm table-fixed">
@@ -514,17 +518,38 @@ function PunchLog({ employees }) {
               {data.rows.map((r) => (
                 <tr key={r.id} className="hover:bg-pearl/60">
                   <TD className="truncate">
-                    {r.name ? <span className="font-medium">{r.name}</span> : <span className="font-medium text-muted">Card not linked</span>}
+                    {r.name ? (
+                      <span className="font-medium">{r.name}</span>
+                    ) : (
+                      <span className="font-medium text-muted">
+                        Card not linked
+                      </span>
+                    )}
                   </TD>
                   <TD className="num hidden sm:table-cell">{r.enrollmentId}</TD>
-                  <TD className="num hidden md:table-cell text-ink-soft">{r.workDate}</TD>
+                  <TD className="num hidden md:table-cell text-ink-soft">
+                    {r.workDate}
+                  </TD>
                   <TD className="num">{r.inPunchIST || "—"}</TD>
-                  <TD className="num hidden sm:table-cell">{r.outPunchIST || "—"}</TD>
-                  <TD className="num hidden lg:table-cell text-right">{r.hours || "—"}</TD>
+                  <TD className="num hidden sm:table-cell">
+                    {r.outPunchIST || "—"}
+                  </TD>
+                  <TD className="num hidden lg:table-cell text-right">
+                    {r.hours || "—"}
+                  </TD>
                   <TD>
                     {r.code ? (
-                      <span className={cx("inline-flex items-center gap-1.5 rounded-full border px-2.5 h-6 text-[12px] font-semibold whitespace-nowrap", CODE_STYLE[r.code])}>{r.status || CODE_LABEL[r.code]}</span>
-                    ) : "—"}
+                      <span
+                        className={cx(
+                          "inline-flex items-center gap-1.5 rounded-full border px-2.5 h-6 text-[12px] font-semibold whitespace-nowrap",
+                          CODE_STYLE[r.code],
+                        )}
+                      >
+                        {r.status || CODE_LABEL[r.code]}
+                      </span>
+                    ) : (
+                      "—"
+                    )}
                   </TD>
                 </tr>
               ))}

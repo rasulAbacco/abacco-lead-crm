@@ -14,6 +14,7 @@ import {
   monthDays,
   monthRange,
   MONTH_NAMES,
+  addMonths,
 } from "../utils/time.js";
 import {
   monthlyAttendance,
@@ -41,6 +42,8 @@ import {
 } from "../utils/attendanceExcel.js";
 import {
   emailAttendanceReport,
+  attendanceMailStatus,
+  isReportReleased,
   emailPunchReport,
 } from "../jobs/attendanceJobs.js";
 import { sendXlsx } from "../utils/excel.js";
@@ -292,6 +295,80 @@ router.get(
   }),
 );
 
+/* ---------- my monthly report (only months whose report was emailed) ---------- */
+async function myReleasedMonths() {
+  const now = centralParts(new Date());
+  const out = [];
+  for (let i = 1; i <= config.attendanceMonths; i++) {
+    const mm = addMonths(now, -i);
+    if (await isReportReleased(mm.year, mm.month))
+      out.push({
+        year: mm.year,
+        month: mm.month,
+        key: `${mm.year}-${String(mm.month).padStart(2, "0")}`,
+        label: `${MONTH_NAMES[mm.month - 1]} ${mm.year}`,
+      });
+  }
+  return out;
+}
+
+router.get(
+  "/me/months",
+  ah(async (req, res) => res.json({ months: await myReleasedMonths() })),
+);
+
+async function myMonth(req, res) {
+  const { year, month } = ym(req.query);
+  if (!(await isReportReleased(year, month))) {
+    res
+      .status(404)
+      .json({
+        message:
+          "This month's report is not ready yet. It appears here after it is emailed on the 1st.",
+      });
+    return null;
+  }
+  const report = await monthlyAttendance(year, month, {
+    employeeId: req.user.employeeId,
+  });
+  const row = report.rows.find((r) => r.employeeId === req.user.employeeId);
+  if (!row) {
+    res
+      .status(404)
+      .json({ message: "No attendance found for you in that month." });
+    return null;
+  }
+  return { ...report, rows: [row] }; // only this person's data
+}
+
+router.get(
+  "/me/month",
+  ah(async (req, res) => {
+    const report = await myMonth(req, res);
+    if (!report) return;
+    res.json({
+      label: report.label,
+      days: report.days,
+      fullDayHours: report.fullDayHours,
+      row: report.rows[0],
+    });
+  }),
+);
+
+router.get(
+  "/me/month/export",
+  ah(async (req, res) => {
+    const report = await myMonth(req, res);
+    if (!report) return;
+    const { year, month } = ym(req.query);
+    sendXlsx(
+      res,
+      attendanceWorkbookBuffer(report),
+      `my-attendance-${year}-${String(month).padStart(2, "0")}.xlsx`,
+    );
+  }),
+);
+
 /* ===================== ADMIN ===================== */
 const admin = express.Router();
 admin.use(requireAdmin);
@@ -373,12 +450,26 @@ admin.post(
   "/monthly/email",
   ah(async (req, res) => {
     const { year, month } = ym(req.body || {});
-    const ok = await emailAttendanceReport(year, month, { force: true });
+    const ok = await emailAttendanceReport(year, month, {
+      force: true,
+      by: req.user?.fullName || "Admin",
+    });
+    const status = await attendanceMailStatus(year, month);
     if (!ok)
-      return res
-        .status(502)
-        .json({ message: "Email could not be sent. Check the SMTP settings." });
-    res.json({ success: true, to: config.attendanceReportEmail });
+      return res.status(502).json({
+        message: `Email could not be sent: ${status.error || "check the SMTP settings"}`,
+        status,
+      });
+    res.json({ success: true, to: config.attendanceReportEmail, status });
+  }),
+);
+
+/* Was this month's report emailed? + recent attendance emails */
+admin.get(
+  "/monthly/email-status",
+  ah(async (req, res) => {
+    const { year, month } = ym(req.query);
+    res.json(await attendanceMailStatus(year, month));
   }),
 );
 
@@ -908,11 +999,9 @@ admin.put(
         create: { date, type, note },
       });
     } else {
-      return res
-        .status(400)
-        .json({
-          message: "Type must be WORKING, WEEK_OFF, HOLIDAY or DEFAULT",
-        });
+      return res.status(400).json({
+        message: "Type must be WORKING, WEEK_OFF, HOLIDAY or DEFAULT",
+      });
     }
     res.json({ success: true });
   }),

@@ -31,6 +31,119 @@ import { notify, notifyAdmins } from "../services/notify.js";
 
 const metaKey = (y, m) => `attendance-email:${y}-${String(m).padStart(2, "0")}`;
 
+/** Employees can see a month's report once it has been emailed (not for skipped / unsent months). */
+export async function isReportReleased(year, month) {
+  const meta = await prisma.appMeta.findUnique({
+    where: { key: metaKey(year, month) },
+  });
+  return !!meta && !String(meta.value).startsWith("skipped");
+}
+
+/** Tell each employee their own report is ready (one notification per month; a resend refreshes it). */
+async function notifyEmployeesReportReady(report, year, month) {
+  const ym = `${year}-${String(month).padStart(2, "0")}`;
+  for (const r of report.rows) {
+    if (r.role !== "EMPLOYEE") continue; // developers have no login
+    const s = r.summary;
+    await notify(r.employeeId, {
+      type: "attendance",
+      title: `Your ${report.label} attendance report is ready`,
+      body: `${s.present} present, ${s.halfDay} half day, ${s.absent} absent${s.missingOut ? `, ${s.missingOut} missing punch-out` : ""}. Tap to view and download it.`,
+      link: `/myreport?tab=attendance&month=${ym}`,
+      refKey: `att-report:${ym}`,
+    });
+  }
+}
+
+/* ---- email log: every attendance / punch report email (sent, failed, skipped) ---- */
+const LOG_KEY = "attendance-mail-log";
+const LOG_MAX = 60;
+
+async function readLog() {
+  const row = await prisma.appMeta.findUnique({ where: { key: LOG_KEY } });
+  try {
+    return row ? JSON.parse(row.value) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** entry: { kind: "monthly"|"punch", month: "yyyy-MM", label, status: "sent"|"failed"|"skipped", to, auto, by, error } */
+async function logMail(entry) {
+  try {
+    const log = await readLog();
+    const now = new Date().toISOString();
+    const last = log[0];
+    // hourly automatic retries of the same failed email update one line instead of adding many
+    if (
+      last &&
+      entry.status === "failed" &&
+      last.status === "failed" &&
+      last.kind === entry.kind &&
+      last.month === entry.month &&
+      last.auto &&
+      entry.auto
+    ) {
+      last.at = now;
+      last.attempts = (last.attempts || 1) + 1;
+      last.error = entry.error;
+    } else {
+      log.unshift({ ...entry, at: now, attempts: 1 });
+    }
+    const value = JSON.stringify(log.slice(0, LOG_MAX));
+    await prisma.appMeta.upsert({
+      where: { key: LOG_KEY },
+      update: { value },
+      create: { key: LOG_KEY, value },
+    });
+  } catch (err) {
+    console.error("mail log failed:", err.message);
+  }
+}
+
+/** Email status of one month's report + recent emails (shown on the Attendance page) */
+export async function attendanceMailStatus(year, month, now = new Date()) {
+  const ym = `${year}-${String(month).padStart(2, "0")}`;
+  const meta = await prisma.appMeta.findUnique({
+    where: { key: metaKey(year, month) },
+  });
+  const log = await readLog();
+  const monthly = log.filter((l) => l.kind === "monthly" && l.month === ym);
+  const lastSent = monthly.find((l) => l.status === "sent");
+  const lastFailed = monthly.find((l) => l.status === "failed");
+  const skipped = meta?.value?.startsWith("skipped");
+  const sentAt = meta && !skipped ? lastSent?.at || meta.value : null;
+  // automatic email: 1st of the next month (US Central), from the hourly job
+  const autoAt = monthRange(year, month).end;
+  return {
+    label: monthLabel(year, month),
+    to: config.attendanceReportEmail,
+    status: sentAt
+      ? "sent"
+      : skipped
+        ? "skipped"
+        : lastFailed
+          ? "failed"
+          : now >= autoAt
+            ? "due"
+            : "scheduled",
+    sentAt,
+    sentTo: lastSent?.to || config.attendanceReportEmail,
+    sentAuto: lastSent ? !!lastSent.auto : null,
+    sentBy: lastSent?.by || null,
+    failedAt:
+      lastFailed && (!sentAt || lastFailed.at > sentAt) ? lastFailed.at : null,
+    error:
+      lastFailed && (!sentAt || lastFailed.at > sentAt)
+        ? lastFailed.error
+        : null,
+    attempts: lastFailed?.attempts || 0,
+    autoAt: autoAt.toISOString(),
+    lastPunch: log.find((l) => l.kind === "punch" && l.month === ym) || null,
+    recent: log.slice(0, 15),
+  };
+}
+
 export async function autoClockOut(now = new Date()) {
   const cutoff = lastIstCutoff(now, config.autoClockOutIst);
   const open = await prisma.workSession.findMany({
@@ -59,8 +172,9 @@ export async function autoClockOut(now = new Date()) {
 export async function emailAttendanceReport(
   year,
   month,
-  { force = false } = {},
+  { force = false, by = null } = {},
 ) {
+  const ym = `${year}-${String(month).padStart(2, "0")}`;
   const key = metaKey(year, month);
   if (!force && (await prisma.appMeta.findUnique({ where: { key } })))
     return true;
@@ -72,6 +186,15 @@ export async function emailAttendanceReport(
       where: { key },
       update: { value: "skipped:no-data" },
       create: { key, value: "skipped:no-data" },
+    });
+    await logMail({
+      kind: "monthly",
+      month: ym,
+      label: monthLabel(year, month),
+      status: "skipped",
+      to: config.attendanceReportEmail,
+      auto: true,
+      error: "No punches or clock-ins that month",
     });
     return true;
   }
@@ -107,6 +230,18 @@ export async function emailAttendanceReport(
       update: { value: new Date().toISOString() },
       create: { key, value: new Date().toISOString() },
     });
+    await logMail({
+      kind: "monthly",
+      month: ym,
+      label: report.label,
+      status: "sent",
+      to: config.attendanceReportEmail,
+      auto: !by,
+      by,
+    });
+    await notifyEmployeesReportReady(report, year, month).catch((e) =>
+      console.error("employee report notifications failed:", e.message),
+    );
     await notifyAdmins({
       type: "attendance",
       title: `${report.label} attendance report emailed`,
@@ -123,6 +258,16 @@ export async function emailAttendanceReport(
       `❌ Attendance report ${report.label} email failed:`,
       err.message,
     );
+    await logMail({
+      kind: "monthly",
+      month: ym,
+      label: report.label,
+      status: "failed",
+      to: config.attendanceReportEmail,
+      auto: !by,
+      by,
+      error: err.message,
+    });
     await notifyAdmins({
       type: "attendance",
       title: `${report.label} attendance email failed`,
@@ -159,23 +304,47 @@ export async function emailPunchReport(
     report.range && report.rangeLabel !== report.label
       ? `${report.range.from}_to_${report.range.to}`
       : `${year}-${String(month).padStart(2, "0")}`;
-  await sendMail({
+  const ym = `${year}-${String(month).padStart(2, "0")}`;
+  try {
+    await sendMail({
+      to: config.attendanceReportEmail,
+      subject: `Punch in / out report: ${report.rangeLabel}`,
+      text: `Attached: punch in / punch out report (${report.rangeLabel}) for ${report.rows.length} employees.`,
+      html: punchReportEmailHtml({
+        title: report.rangeLabel,
+        employees: report.rows.length,
+        days: report.days.length,
+        totals,
+        sentBy,
+      }),
+      attachments: [
+        {
+          filename: `punch-in-out-${tag}.xlsx`,
+          content: punchGridWorkbookBuffer(report),
+        },
+      ],
+    });
+  } catch (err) {
+    await logMail({
+      kind: "punch",
+      month: ym,
+      label: `Punch in / out: ${report.rangeLabel}`,
+      status: "failed",
+      to: config.attendanceReportEmail,
+      auto: false,
+      by: sentBy,
+      error: err.message,
+    });
+    throw err;
+  }
+  await logMail({
+    kind: "punch",
+    month: ym,
+    label: `Punch in / out: ${report.rangeLabel}`,
+    status: "sent",
     to: config.attendanceReportEmail,
-    subject: `Punch in / out report: ${report.rangeLabel}`,
-    text: `Attached: punch in / punch out report (${report.rangeLabel}) for ${report.rows.length} employees.`,
-    html: punchReportEmailHtml({
-      title: report.rangeLabel,
-      employees: report.rows.length,
-      days: report.days.length,
-      totals,
-      sentBy,
-    }),
-    attachments: [
-      {
-        filename: `punch-in-out-${tag}.xlsx`,
-        content: punchGridWorkbookBuffer(report),
-      },
-    ],
+    auto: false,
+    by: sentBy,
   });
   console.log(
     `📧 Punch report ${report.rangeLabel} emailed to ${config.attendanceReportEmail}`,
