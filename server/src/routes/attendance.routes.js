@@ -320,12 +320,10 @@ router.get(
 async function myMonth(req, res) {
   const { year, month } = ym(req.query);
   if (!(await isReportReleased(year, month))) {
-    res
-      .status(404)
-      .json({
-        message:
-          "This month's report is not ready yet. It appears here after it is emailed on the 1st.",
-      });
+    res.status(404).json({
+      message:
+        "This month's report is not ready yet. It appears here after it is emailed on the 1st.",
+    });
     return null;
   }
   const report = await monthlyAttendance(year, month, {
@@ -867,6 +865,106 @@ admin.patch(
    (e.g. every Saturday while behind target) or has it off.
 ===================================================================== */
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const SHORT_MON = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+];
+const SHORT_DAY = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const utcOf = (key) => new Date(`${key}T00:00:00Z`);
+const nextKey = (key) =>
+  new Date(utcOf(key).getTime() + 86400000).toISOString().slice(0, 10);
+
+/** ["2026-12-24".."2026-12-27","2026-12-31","2027-01-01"..] -> [{from,to,dates}] (consecutive runs) */
+function dateRuns(dates) {
+  const list = [...new Set(dates)].sort();
+  const runs = [];
+  for (const d of list) {
+    const last = runs[runs.length - 1];
+    if (last && nextKey(last.to) === d) {
+      last.to = d;
+      last.dates.push(d);
+    } else runs.push({ from: d, to: d, dates: [d] });
+  }
+  return runs;
+}
+
+/** "Sat 5 Dec", "24–27 Dec", "31 Dec – 3 Jan" joined by commas */
+function datesText(dates) {
+  const part = (k, withDay) => {
+    const d = utcOf(k);
+    return `${withDay ? `${SHORT_DAY[d.getUTCDay()]} ` : ""}${d.getUTCDate()} ${SHORT_MON[d.getUTCMonth()]}`;
+  };
+  return dateRuns(dates)
+    .map((r) => {
+      if (r.from === r.to) return part(r.from, true);
+      const a = utcOf(r.from),
+        b = utcOf(r.to);
+      return a.getUTCMonth() === b.getUTCMonth()
+        ? `${a.getUTCDate()}–${b.getUTCDate()} ${SHORT_MON[b.getUTCMonth()]}`
+        : `${part(r.from)} – ${part(r.to)}`;
+    })
+    .join(", ");
+}
+
+/** One notification per person for one change, listing all its dates. Only today / future dates. */
+async function notifyDays(employeeIds, { kind, dates, note }) {
+  const today = dateKey(new Date());
+  const upcoming = dates.filter((d) => d >= today);
+  if (!upcoming.length || !employeeIds.length) return;
+  const text = datesText(upcoming);
+  const n = upcoming.length;
+  const T = {
+    HOLIDAY: [
+      `Holiday${n > 1 ? "s" : ""}: ${text}`,
+      note ? `${note}. Office closed.` : "Office closed. Enjoy the break!",
+    ],
+    WEEK_OFF: [
+      `Day${n > 1 ? "s" : ""} off: ${text}`,
+      note || "No work on these days.",
+    ],
+    WORKING: [
+      `Working day${n > 1 ? "s" : ""}: ${text}`,
+      `${note ? `${note}. ` : ""}Please come to work and punch in as usual.`,
+    ],
+    DEFAULT: [
+      `Schedule update: ${text}`,
+      `Back to the normal schedule${note ? ` (${note})` : ""}.`,
+    ],
+    PERSON_WORK: [
+      `You are working: ${text}`,
+      `${note ? `${note}. ` : ""}Please come to work and punch in as usual.`,
+    ],
+    PERSON_OFF: [
+      `You have ${n > 1 ? "these days" : "a day"} off: ${text}`,
+      note || "No work for you on these days.",
+    ],
+  }[kind];
+  await notify(employeeIds, {
+    type: "attendance",
+    title: T[0],
+    body: T[1],
+    link: "/employee-dashboard",
+  });
+}
+
+/** active people with a login (developers can't log in, so they get no notifications) */
+async function loginPeople() {
+  const rows = await prisma.employee.findMany({
+    where: { isActive: true, role: "EMPLOYEE" },
+    select: { employeeId: true },
+  });
+  return rows.map((r) => r.employeeId);
+}
 
 admin.get(
   "/calendar",
@@ -1039,7 +1137,7 @@ admin.put(
         where: {
           isActive: true,
           saturdayRule: "ALTERNATE",
-          role: { in: ["EMPLOYEE", "DEVELOPER"] },
+          role: "EMPLOYEE", // developers have no login
         },
         select: { employeeId: true },
       });
@@ -1109,27 +1207,150 @@ admin.put(
         );
     await prisma.$transaction(ops);
 
-    // tell people about extra working days
-    if (working) {
-      const nice = dates
-        .sort()
-        .map((d) =>
-          formatCentral(new Date(`${d}T12:00:00-06:00`), "EEE, MMM d"),
-        );
-      await notify(
-        valid.map((v) => v.employeeId),
-        {
-          type: "attendance",
-          title:
-            dates.length === 1
-              ? `You are working on ${nice[0]}`
-              : `${dates.length} extra working days`,
-          body: `${nice.join(", ")}${note ? `. ${note}` : ""}`,
-          link: "/employee-dashboard",
-        },
-      ).catch(() => {});
+    // one notification per person listing all the dates of this change
+    if (req.body?.notify !== false) {
+      const loginIds = new Set(await loginPeople());
+      await notifyDays(
+        valid.map((v) => v.employeeId).filter((id) => loginIds.has(id)),
+        { kind: working ? "PERSON_WORK" : "PERSON_OFF", dates, note },
+      ).catch((e) => console.error("calendar notify failed:", e.message));
     }
     res.json({ success: true, changed: ops.length });
+  }),
+);
+
+/* Several dates at once, for everyone: HOLIDAY / WORKING / WEEK_OFF, or DEFAULT (back to normal).
+   Clears people's own exceptions on those dates so nobody is left "still working" on a holiday.
+   Sends ONE notification per employee listing all the dates. */
+admin.put(
+  "/calendar/bulk",
+  ah(async (req, res) => {
+    const dates = [
+      ...new Set((req.body?.dates || []).filter((d) => DATE_RE.test(d))),
+    ]
+      .sort()
+      .slice(0, 120);
+    const type = req.body?.type || "DEFAULT";
+    const note =
+      String(req.body?.note || "")
+        .trim()
+        .slice(0, 120) || null;
+    if (!dates.length)
+      return res.status(400).json({ message: "Pick at least one date" });
+    if (!["HOLIDAY", "WORKING", "WEEK_OFF", "DEFAULT"].includes(type))
+      return res
+        .status(400)
+        .json({
+          message: "Type must be HOLIDAY, WORKING, WEEK_OFF or DEFAULT",
+        });
+
+    const ops = [
+      prisma.workDayOverride.deleteMany({ where: { date: { in: dates } } }),
+    ];
+    if (type === "DEFAULT")
+      ops.push(
+        prisma.workCalendarDay.deleteMany({ where: { date: { in: dates } } }),
+      );
+    else
+      for (const date of dates)
+        ops.push(
+          prisma.workCalendarDay.upsert({
+            where: { date },
+            update: { type, note },
+            create: { date, type, note },
+          }),
+        );
+    await prisma.$transaction(ops);
+
+    if (req.body?.notify !== false)
+      await notifyDays(await loginPeople(), { kind: type, dates, note }).catch(
+        (e) => console.error("calendar notify failed:", e.message),
+      );
+    res.json({ success: true, dates: dates.length, text: datesText(dates) });
+  }),
+);
+
+/* Everything set from the start of this month onwards, grouped into readable lines
+   ("Holiday, Christmas: 24–27 Dec"), for the "Upcoming" list. */
+admin.get(
+  "/calendar/upcoming",
+  ah(async (req, res) => {
+    const now = centralParts();
+    const from = `${now.year}-${String(now.month).padStart(2, "0")}-01`;
+    const [company, personal, people] = await Promise.all([
+      prisma.workCalendarDay.findMany({
+        where: { date: { gte: from } },
+        orderBy: { date: "asc" },
+      }),
+      prisma.workDayOverride.findMany({
+        where: { date: { gte: from } },
+        orderBy: { date: "asc" },
+      }),
+      prisma.employee.findMany({
+        select: { employeeId: true, fullName: true },
+      }),
+    ]);
+    const nameOf = new Map(people.map((p) => [p.employeeId, p.fullName]));
+
+    // company days: same type + note, and either next to each other or saved together (one save = one line)
+    const groups = [];
+    for (const c of company) {
+      const at = new Date(c.updatedAt).getTime();
+      const g = groups.find(
+        (x) =>
+          x.type === c.type &&
+          x.note === (c.note || null) &&
+          (nextKey(x.dates[x.dates.length - 1]) === c.date ||
+            Math.abs(x.at - at) < 5000),
+      );
+      if (g) g.dates.push(c.date);
+      else
+        groups.push({
+          scope: "everyone",
+          type: c.type,
+          note: c.note || null,
+          dates: [c.date],
+          at,
+        });
+    }
+    groups.forEach((g) => delete g.at);
+    // people's own days: same working/note and same people -> one line
+    const byDate = new Map();
+    for (const o of personal) {
+      const k = `${o.date}|${o.working}|${o.note || ""}`;
+      if (!byDate.has(k))
+        byDate.set(k, {
+          date: o.date,
+          working: o.working,
+          note: o.note || null,
+          ids: [],
+        });
+      byDate.get(k).ids.push(o.employeeId);
+    }
+    const personGroups = new Map();
+    for (const v of byDate.values()) {
+      const ids = v.ids.sort();
+      const k = `${v.working}|${v.note || ""}|${ids.join(",")}`;
+      if (!personGroups.has(k))
+        personGroups.set(k, {
+          scope: "people",
+          type: v.working ? "WORKING" : "WEEK_OFF",
+          note: v.note,
+          employeeIds: ids,
+          names: ids.map((id) => nameOf.get(id) || id),
+          dates: [],
+        });
+      personGroups.get(k).dates.push(v.date);
+    }
+    const all = [...groups, ...personGroups.values()]
+      .map((g) => ({
+        ...g,
+        from: g.dates[0],
+        to: g.dates[g.dates.length - 1],
+        text: datesText(g.dates),
+      }))
+      .sort((a, b) => a.from.localeCompare(b.from));
+    res.json({ today: dateKey(new Date()), items: all });
   }),
 );
 
